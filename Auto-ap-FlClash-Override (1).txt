@@ -1,0 +1,214 @@
+// FlClash JavaScript 覆写脚本
+// 由 Auto ap.yaml 转换；保留机场订阅提供的节点，不写入任何订阅地址。
+// DNS 配置按原 YAML 保留；策略组改为从当前订阅节点动态生成。
+
+function main(config) {
+  config = config || {};
+
+  // ---------- 原配置 DNS：保持原样 ----------
+  config.dns = {
+    enable: true,
+    ipv6: true,
+    "use-hosts": true,
+    "cache-algorithm": "arc",
+    "use-system-hosts": true,
+    "enhanced-mode": "fake-ip",
+    "fake-ip-range": "198.18.0.1/15",
+    "fake-ip-range6": "2001:2::1/48",
+    "fake-ip-filter": ["rule-set:private", "rule-set:fakeip_filter", "rule-set:cn"],
+    "default-nameserver": [
+      "114.114.114.114#DIRECT",
+      "tls://223.5.5.5#DIRECT",
+      "https://1.12.12.12/dns-query#DIRECT"
+    ],
+    "proxy-server-nameserver": [
+      "114.114.114.114#DIRECT",
+      "tls://223.5.5.5#DIRECT",
+      "https://doh.pub/dns-query#DIRECT"
+    ],
+    nameserver: [
+      "https://cloudflare-dns.com/dns-query#Fish",
+      "https://dns.google/dns-query#Fish"
+    ],
+    "nameserver-policy": {
+      "*": "system",
+      "rule-set:private": "system",
+      "rule-set:douyin": ["180.184.1.1#DIRECT", "180.184.2.2#DIRECT"],
+      "rule-set:cn": ["223.5.5.5#DIRECT", "119.29.29.29#DIRECT"]
+    },
+    "direct-nameserver": ["223.5.5.5#DIRECT", "119.29.29.29#DIRECT"],
+    "direct-nameserver-follow-policy": true
+  };
+
+  // ---------- 原配置 hosts ----------
+  config.hosts = Object.assign({}, config.hosts || {}, {
+    "doh.pub": ["1.12.12.12", "120.53.53.53"],
+    "dns.google": ["8.8.8.8", "8.8.4.4"],
+    "services.googleapis.cn": "services.googleapis.com",
+    "+.mcdn.bilivideo.com": ["0.0.0.0"],
+    "+.mcdn.bilivideo.cn": ["0.0.0.0"],
+    "+.edge.mountaintoys.cn": ["0.0.0.0"],
+    "+.h2.smtcdns.net": ["0.0.0.0"]
+  });
+
+  // ---------- 原配置嗅探设置 ----------
+  config.sniffer = {
+    enable: true,
+    "force-dns-mapping": true,
+    "parse-pure-ip": true,
+    "override-destination": false,
+    sniff: {
+      HTTP: { ports: [80, "8080-8880"], "override-destination": true },
+      TLS: { ports: [443, 8443] },
+      QUIC: { ports: [443, 8443] }
+    },
+    "skip-domain": ["Mijia Cloud", "+.push.apple.com"]
+  };
+
+  // ---------- 原配置 TUN 设置 ----------
+  config.tun = Object.assign({}, config.tun || {}, {
+    enable: true,
+    stack: "mips",
+    "auto-route": true,
+    "strict-route": true,
+    "auto-redirect": true,
+    "auto-detect-interface": true,
+    "dns-hijack": ["any:53", "tcp://any:53"]
+  });
+
+  // 不覆盖订阅节点。只补充原 YAML 中的 DIRECT / REJECT 两个自定义入口。
+  config.proxies = Array.isArray(config.proxies) ? config.proxies : [];
+  const proxyNames = new Set(config.proxies.map(p => p && p.name).filter(Boolean));
+  if (!proxyNames.has("直连")) config.proxies.push({ name: "直连", type: "direct" });
+  if (!proxyNames.has("拒绝")) config.proxies.push({ name: "拒绝", type: "reject" });
+
+  const allNames = config.proxies.map(p => p && p.name).filter(Boolean);
+  const directName = allNames.includes("直连") ? "直连" : "DIRECT";
+  const rejectName = allNames.includes("拒绝") ? "拒绝" : "REJECT";
+  const pick = (regex) => allNames.filter(name => regex.test(name) && name !== "直连" && name !== "拒绝");
+
+  const hk = pick(/港|HK|Hong Kong|🇭🇰/i);
+  const sg = pick(/新加坡|坡|SG|狮城|Singapore|🇸🇬/i);
+  const jp = pick(/日本|东京|大阪|JP|Japan|🇯🇵/i);
+  const us = pick(/美国|美西|美东|United States|America|\bUS\b|🇺🇸/i);
+  const known = new Set([].concat(hk, sg, jp, us));
+  const ot = allNames.filter(name => name !== "直连" && name !== "拒绝" && !known.has(name));
+
+  // 国家组只放对应地区的机场节点，不混入“直连”和“拒绝”。
+  const countryGroups = [];
+  const addCountryGroup = (name, nodes) => {
+    // 没有匹配到该地区节点时，不创建空分组。
+    if (nodes.length > 0) {
+      countryGroups.push({
+        name: name,
+        type: "select",
+        proxies: nodes
+      });
+    }
+  };
+
+  addCountryGroup("HK", hk);
+  addCountryGroup("SG", sg);
+  addCountryGroup("JP", jp);
+  addCountryGroup("US", us);
+  addCountryGroup("OT", ot);
+
+  const availableCountries = countryGroups.map(group => group.name);
+  const serviceChoices = availableCountries.concat([directName, rejectName]);
+
+  // ---------- 策略组：节点直接取自当前机场订阅 ----------
+  config["proxy-groups"] = [
+    {
+      name: "AI",
+      type: "select",
+      proxies: availableCountries.length ? availableCountries.slice() : [directName, rejectName]
+    },
+    {
+      name: "Emby",
+      type: "select",
+      proxies: availableCountries.length ? availableCountries.slice() : [directName, rejectName]
+    },
+    {
+      name: "流媒体",
+      type: "select",
+      proxies: availableCountries.length ? availableCountries.slice() : [directName, rejectName]
+    },
+    {
+      name: "Google",
+      type: "select",
+      proxies: availableCountries.length ? availableCountries.slice() : [directName, rejectName]
+    },
+    {
+      name: "Fish",
+      type: "select",
+      proxies: availableCountries.length ? availableCountries.slice() : [directName, rejectName]
+    }
+  ].concat(countryGroups);
+
+  // ---------- 规则集：沿用原 YAML 的地址与路径 ----------
+  const domain = {
+    type: "http",
+    behavior: "domain",
+    format: "mrs",
+    interval: 86400
+  };
+
+  const ip = {
+    type: "http",
+    behavior: "ipcidr",
+    format: "mrs",
+    interval: 86400
+  };
+  config["rule-providers"] = {
+    private: Object.assign({}, domain, {
+      url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/private.mrs",
+      path: "./ruleset/private.mrs"
+    }),
+    fakeip_filter: Object.assign({}, domain, {
+      url: "https://cdn.jsdmirror.com/gh/appshubcc/bett-rules@meta/geo/geosite/fakeip-filter.mrs",
+      path: "./ruleset/fakeip_filter.mrs"
+    }),
+    private_IP: Object.assign({}, ip, { url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/private.mrs", path: "./ruleset/private_ip.mrs" }),
+    "geolocation-cn": Object.assign({}, domain, { url: "https://cdn.jsdmirror.com/gh/appshubcc/bett-rules@meta/geo/geosite/geolocation-cn.mrs", path: "./ruleset/geolocation-cn.mrs" }),
+    CN: Object.assign({}, domain, { url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs", path: "./ruleset/CN.mrs" }),
+    CN_IP: Object.assign({}, ip, { url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs", path: "./ruleset/CN_IP.mrs" }),
+    "china-list": Object.assign({}, domain, { url: "https://raw.githubusercontent.com/wwqgtxx/clash-rules/release/direct.mrs", path: "./ruleset/china-list.mrs" }),
+    ai: Object.assign({}, domain, { url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ai-!cn.mrs", path: "./ruleset/AI专属.mrs" }),
+    telegram: Object.assign({}, domain, { url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/telegram.mrs", path: "./ruleset/telegram.mrs" }),
+    telegram_ip: Object.assign({}, ip, { url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/telegram.mrs", path: "./ruleset/telegram_ip.mrs" }),
+    tiktok: Object.assign({}, domain, { url: "https://gh-proxy.com/github.com/metacubex/meta-rules-dat/raw/refs/heads/meta/geo/geosite/tiktok.mrs", path: "./ruleset/tiktok.mrs" }),
+    youtube: Object.assign({}, domain, { url: "https://gh-proxy.com/github.com/metacubex/meta-rules-dat/raw/refs/heads/meta/geo/geosite/youtube.mrs", path: "./ruleset/youtube.mrs" }),
+    Spotify: Object.assign({}, domain, { url: "https://gh-proxy.com/github.com/metacubex/meta-rules-dat/raw/refs/heads/meta/geo/geosite/spotify.mrs", path: "./ruleset/spotify.mrs" }),
+    Twitter: Object.assign({}, domain, { url: "https://gh-proxy.com/github.com/metacubex/meta-rules-dat/raw/refs/heads/meta/geo/geosite/x.mrs", path: "./ruleset/Twitter.mrs" }),
+    google: Object.assign({}, domain, { url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/google.mrs", path: "./ruleset/google.mrs" }),
+    google_ip: Object.assign({}, ip, { url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/google.mrs", path: "./ruleset/google_ip.mrs" }),
+    douyin: Object.assign({}, domain, { url: "https://cdn.jsdmirror.com/gh/appshubcc/bett-rules@meta/geo/geosite/douyin.mrs", path: "./ruleset/douyin.mrs" })
+  };
+
+  // ---------- 原 YAML 分流规则 ----------
+  config.rules = [
+    "AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,youtube)),REJECT",
+    "RULE-SET,private,DIRECT",
+    "RULE-SET,private_IP,DIRECT,no-resolve",
+    "RULE-SET,geolocation-cn,DIRECT",
+    "RULE-SET,ai,AI",
+    "RULE-SET,telegram,HK",
+    "RULE-SET,telegram_ip,HK,no-resolve",
+    "RULE-SET,youtube,流媒体",
+    "RULE-SET,tiktok,流媒体",
+    "RULE-SET,Spotify,流媒体",
+    "RULE-SET,google,Google",
+    "RULE-SET,google_ip,Google,no-resolve",
+    "RULE-SET,Twitter,JP",
+    "DOMAIN-KEYWORD,mobaiemby,Emby",
+    "DOMAIN-KEYWORD,okemby,Emby",
+    "DOMAIN-SUFFIX,cn2gias.uk,Emby",
+    "DOMAIN-KEYWORD,emby,Emby",
+    "RULE-SET,CN,DIRECT",
+    "RULE-SET,CN_IP,DIRECT,no-resolve",
+    "RULE-SET,china-list,DIRECT",
+    "MATCH,Fish"
+  ];
+
+  return config;
+}
